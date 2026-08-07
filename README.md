@@ -1,29 +1,39 @@
 # Send to NAS
 
-Move files and folders from MacOS Finder to a NAS over SSH. Faster and more robust than the standard MacOS implementation. Suitable for moving large amounts of files/folders. Transfer speeds increases dramatically for moving large sets of small/medium files. 
+Move files and folders from macOS Finder to a NAS over SSH — faster and more
+robust than dragging them over SMB. Built for shifting large amounts of data:
+for big sets of small and medium files, transfer speed increases dramatically.
+
+![Transfer progress](docs/progress.png)
 
 Right-click a selection in Finder → **Quick Actions → Send to NAS** → pick a
 destination in a column browser → the files stream over SSH, every file is
 verified at the destination, and only then are the originals moved to the Trash.
 
-features:
-- select folder(s) and transfer in batch
-- send 2-3 batches at once, queue the rest for optimal throughput
-- pause/resume transfers
-- cancel transfer: preserves transferred folders,  
-- abort: reverts to pre-transfer situation
-
+![Destination picker](docs/picker.png)
 
 ## Why not just drag them in Finder
 
+- **Batch transfers** — select any number of files and folders at once. Each is
+  transferred, verified and trashed independently, so one problem folder never
+  blocks the rest of the batch
+- **Much faster for many small files** — one continuous `tar` stream instead of a
+  per-file network round trip (~14× versus Finder over SMB on 500 small images).
+  For a single very large file expect parity: SMB already handles that case well
+- **Two batches run at once**, the rest queue — measured faster than running them
+  one after another (+15% on large files, +19% on small)
 - **Merges** into an existing folder instead of replacing or duplicating it
 - **Verifies** every file arrived before deleting anything locally
-- **Far faster for many small files** — one continuous `tar` stream instead of a
-  per-file network round trip (measured ~14× on a folder of small images)
-- **Never destroys the other copy**: a file at the destination that is newer, or
+- **Never destroys the other copy** — a file at the destination that is newer, or
   a different size, is protected and reported instead of overwritten
-- **Undoable** — pause a batch, cancel it, or abort and revert it completely
-- Auto-shortens filenames that are too long for the destination filesystem
+- **Pause and resume** — pausing frees the slot, so a queued batch starts while
+  the big one waits
+- **Cancel** — folders already transferred stay at the destination; the folder in
+  flight is undone so it exists in exactly one place; the rest never start
+- **Abort and revert** — puts the entire batch back the way it was, restoring
+  every original before anything is deleted
+- **Auto-shortens filenames** that are too long for the destination filesystem
+  (encrypted shares cap names near 143 characters)
 
 ## Requirements
 
@@ -37,7 +47,6 @@ features:
 ```bash
 git clone https://github.com/aikibobo/send-to-nas.git
 cd send-to-nas
-cp config.example ~/.config/send-to-nas/config   # edit NAS= and BASE=
 ./install.sh
 ```
 
@@ -48,8 +57,8 @@ nothing unsigned to approve.
 
 ## Configuration
 
-All settings live in `~/.config/send-to-nas/config` — see
-[config.example](config.example). The important ones are `NAS` (your SSH host
+Settings live in `~/.config/send-to-nas/config`, created on first install from
+[config.example](config.example). The two that matter are `NAS` (your SSH host
 alias) and `BASE` (where the destination browser starts).
 
 ## How it works
@@ -58,21 +67,21 @@ alias) and `BASE` (where the destination browser starts).
 |---|---|
 | `bin/send-to-nas` | the engine — all transfer logic, emits JSONL progress events |
 | `bin/send-to-nas-rollback` | undoes a batch from its manifest (dry run by default) |
-| `gui/main.swift` | SwiftUI progress window; renders engine events, no logic |
+| `gui/main.swift` | SwiftUI progress window; renders engine events, holds no logic |
 | `quickaction/` | the Finder Quick Action bundle |
 
 Transfers run as `tar | ssh | tar`. Before each folder the engine snapshots what
-is already at the destination, which is what makes both overwrite-protection and
-precise rollback possible. Runtime state (log, queue, manifests) lives in
-`~/.local/share/send-to-nas/`.
+is already at the destination — that snapshot is what makes both
+overwrite-protection and precise rollback possible. Runtime state (log, queue,
+manifests) lives in `~/.local/share/send-to-nas/`.
 
 See [CLAUDE.md](CLAUDE.md) for the architecture and the invariants behind it.
 
 ## Safety model
 
 - Originals are moved to the Trash, never deleted outright, and only after the
-  destination copy is verified file-by-file
-- If verification fails, the original stays put and the reason is reported
+  destination copy is verified file by file
+- If verification fails the original stays put and the reason is reported
 - Rollback restores the origin *before* removing anything from the destination
 - Rollback only deletes files that were absent from the pre-transfer snapshot
 
