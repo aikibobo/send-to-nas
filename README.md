@@ -1,11 +1,18 @@
 # Send to NAS
 
-Move files and folders from Finder to a NAS over SSH — verified, resumable to
-reason about, and undoable.
+Move files and folders from MacOS Finder to a NAS over SSH. Faster and more robust than the standard MacOS implementation. Suitable for moving large amounts of files/folders. Transfer speeds increases dramatically for moving large sets of small/medium files. 
 
 Right-click a selection in Finder → **Quick Actions → Send to NAS** → pick a
 destination in a column browser → the files stream over SSH, every file is
 verified at the destination, and only then are the originals moved to the Trash.
+
+features:
+- select folder(s) and transfer in batch
+- send 2-3 batches at once, queue the rest for optimal throughput
+- pause/resume transfers
+- cancel transfer: preserves transferred folders,  
+- abort: reverts to pre-transfer situation
+
 
 ## Why not just drag them in Finder
 
