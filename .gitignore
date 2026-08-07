@@ -1,0 +1,8 @@
+# build artefacts — rebuilt by install.sh
+*.app/
+*.bak
+.DS_Store
+
+# runtime state lives in ~/.local/share/send-to-nas, never here
+*.log
+*.jsonl

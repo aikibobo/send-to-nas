@@ -1,0 +1,416 @@
+#!/bin/bash
+# send-to-nas — stream selected Finder files/folders to a chosen NAS folder via
+# tar-over-ssh (aes256-gcm). Folders MERGE into same-named folders at the dest.
+#
+# Each item is transferred, VERIFIED and trashed INDEPENDENTLY, so one bad folder
+# never blocks the rest of a batch. The move is gated on VERIFICATION (real file
+# counts on the NAS), never on tar's exit status — tar exits non-zero for benign
+# Synology-ACL chmod noise, which used to cause false "kept local" results.
+#
+# Usage:
+#   send-to-nas <path> [<path> ...]                 # interactive: pick dest via browser
+#   SEND_TO_NAS_DEST=/volume1/... send-to-nas ...   # non-interactive (scripting/tests)
+#   SEND_TO_NAS_KEEP=1 ...                           # copy only (do NOT trash originals)
+#   SEND_TO_NAS_DRYRUN=1 ...                         # print the generated script path
+#
+# Requires: ~/.ssh/config Host alias "nas"; pv + trash recommended.
+
+set -o pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export COPYFILE_DISABLE=1   # do NOT pack macOS ._ AppleDouble / xattr sidecar files
+
+# ---- configuration ---------------------------------------------------------
+# Defaults can be overridden in ~/.config/send-to-nas/config (simple KEY=VALUE).
+NAS="nas"                        # ssh host alias
+BASE="/volume1/Archive"          # where the destination browser starts
+CIPHER="aes256-gcm@openssh.com"  # fast on CPUs with AES acceleration
+MAXNAME=""                       # filename length limit; empty = detect it
+DRIVE_GUARD="auto"               # auto | off  (Synology Drive conflict guard)
+
+CONFIG="${SEND_TO_NAS_CONFIG:-$HOME/.config/send-to-nas/config}"
+if [ -f "$CONFIG" ]; then
+  # shellcheck disable=SC1090
+  . "$CONFIG"
+fi
+
+notify(){ osascript -e "display notification \"$2\" with title \"Send to NAS\" subtitle \"$1\"" >/dev/null 2>&1; }
+errdlg(){ osascript -e "display dialog \"$1\" with title \"Send to NAS\" buttons {\"OK\"} default button 1 with icon stop" >/dev/null 2>&1; }
+
+if [ "$#" -lt 1 ]; then
+  errdlg "Nothing selected. Select files or folders in Finder first, then choose Send to NAS."
+  echo "no items given" >&2; exit 1
+fi
+
+dest="${SEND_TO_NAS_DEST:-}"
+
+# ---- GUI available and no destination yet? hand the paths to the app, which
+# ---- shows a native column browser and then calls us back with a destination.
+APP="$HOME/Applications/Send to NAS.app"
+if [ -z "$dest" ] && [ -d "$APP" ] && [ "${SEND_TO_NAS_UI:-}" != "terminal" ] && [ -z "${SEND_TO_NAS_INLINE:-}" ]; then
+  Q="$HOME/.local/share/send-to-nas/queue"; mkdir -p "$Q"
+  jq_esc(){ printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+  _paths=""
+  for p in "$@"; do _paths="$_paths,\"$(jq_esc "$p")\""; done
+  printf '{"paths":[%s],"count":%s,"human":"%s"}\n' \
+    "${_paths#,}" "$#" "$(jq_esc "$(du -ch "$@" 2>/dev/null | tail -1 | awk '{print $1}')")" \
+    > "$Q/$(date +%s)-$$.job"
+  open -a "$APP"
+  exit 0
+fi
+
+# ---- pick destination (text browser fallback: Terminal mode / no GUI) ------
+if [ -z "$dest" ]; then
+  cur="$BASE"
+  while [ -z "$dest" ]; do
+    subs=$(ssh -o BatchMode=yes -o LogLevel=ERROR "$NAS" "cd \"$cur\" 2>/dev/null && ls -1p 2>/dev/null | sed -n 's:/\$::p'" 2>/dev/null \
+           | grep -v -x -e '@eaDir' -e '#recycle')
+    choice=$(osascript - "$cur" "$subs" <<'OSA' 2>/dev/null
+on run argv
+  set curPath to item 1 of argv
+  set subsText to item 2 of argv
+  set theItems to {"◆  SEND HERE  →  " & curPath, "↑  Up one level"}
+  if subsText is not "" then
+    repeat with s in (paragraphs of subsText)
+      if (s as text) is not "" then set end of theItems to (s as text)
+    end repeat
+  end if
+  set picked to (choose from list theItems with title "Send to NAS" with prompt "Choose destination folder:" default items {item 1 of theItems} OK button name "Open / Select" cancel button name "Cancel")
+  if picked is false then return "__CANCEL__"
+  return item 1 of picked
+end run
+OSA
+)
+    case "$choice" in
+      __CANCEL__|"") exit 0 ;;
+      "◆  SEND HERE"*) dest="$cur" ;;
+      "↑  Up one level")
+        cur=$(dirname "$cur")
+        case "$cur" in /volume1|/|.) cur="/volume1" ;; esac ;;
+      *) cur="$cur/$choice" ;;
+    esac
+  done
+fi
+
+# ---- guard (Synology only): Synology Drive rewrites files written out-of-band
+# ---- into a synced Team Folder, shattering them into "_Conflict" copies.
+# ---- Skipped silently on any host without Synology's package manager.
+if [ "$DRIVE_GUARD" != "off" ]; then
+  if ssh -o BatchMode=yes -o LogLevel=ERROR "$NAS" \
+       'command -v /usr/syno/bin/synopkg >/dev/null 2>&1 && sudo /usr/syno/bin/synopkg is_onoff SynologyDrive 2>/dev/null' 2>/dev/null \
+       | grep -q "is turned on"; then
+    msg="Synology Drive is running on $NAS. If the destination is inside a Drive-synced folder, Drive will shatter this transfer into _Conflict copies. Stop Drive, choose a destination outside the synced share, or set DRIVE_GUARD=off in $CONFIG."
+    [ -z "${SEND_TO_NAS_DEST:-}${SEND_TO_NAS_INLINE:-}" ] && errdlg "$msg"
+    echo "REFUSED: $msg" >&2
+    exit 1
+  fi
+fi
+
+# ---- filename length limit: probe it rather than assume. Encrypted shares
+# ---- (eCryptfs) cap names around 143 chars where plain ext4/btrfs allow 255.
+if [ -z "$MAXNAME" ]; then
+  MAXNAME=$(ssh -o BatchMode=yes -o LogLevel=ERROR "$NAS" "
+    d=\$(mktemp -d '$(printf "%s" "$dest" | sed "s/'/'\\\\''/g")/.stn-probe.XXXXXX' 2>/dev/null) || exit
+    best=0
+    for n in 255 143 100; do
+      name=\$(printf \"a%.0s\" \$(seq 1 \$n))
+      if touch \"\$d/\$name\" 2>/dev/null; then best=\$n; rm -f \"\$d/\$name\"; break; fi
+    done
+    rmdir \"\$d\" 2>/dev/null; echo \$best" 2>/dev/null)
+  case "$MAXNAME" in ''|*[!0-9]*|0) MAXNAME=143 ;; esac   # unknown → assume the strict case
+fi
+
+LOG="$HOME/.local/share/send-to-nas/transfers.log"; mkdir -p "$(dirname "$LOG")"
+count=$#
+human=$(du -ch "$@" 2>/dev/null | tail -1 | awk '{print $1}')
+
+# ---- generate a self-contained per-item transfer + verify + move script -----
+tmp=$(mktemp /tmp/send-to-nas.XXXXXX); mv "$tmp" "$tmp.command"; tmp="$tmp.command"
+{
+  printf '%s\n' '#!/bin/bash'
+  printf 'export PATH=%q\n' "$PATH"
+  printf 'export COPYFILE_DISABLE=1\n'
+  printf 'LOG=%q; NAS=%q; CIPHER=%q; DEST=%q; MAXNAME=%q\n' "$LOG" "$NAS" "$CIPHER" "$dest" "$MAXNAME"
+  printf 'BATCH_COUNT=%q; BATCH_HUMAN=%q\n' "$count" "$human"
+  printf '%s\n' 'EV="${SEND_TO_NAS_EVENTS:-}"'   # resolved at RUN time, not generation time
+  printf 'SRCS=('
+  for p in "$@"; do printf ' %q' "$p"; done
+  printf ' )\n'
+  cat <<'BODY'
+KEEP="${SEND_TO_NAS_KEEP:-}"
+# Manifest: records what each item actually created on the NAS and where its
+# local original went, so Cancel / Abort-and-revert can undo precisely.
+MF="${SEND_TO_NAS_MANIFEST:-}"
+CTL="${SEND_TO_NAS_CONTROL:-}"      # touch this file to stop after the current item
+CM="/tmp/send-to-nas-cm-$$"
+SSHOPTS="-o BatchMode=yes -o LogLevel=ERROR -o ControlMaster=auto -o ControlPath=$CM -o ControlPersist=120"
+SSHV="ssh -c $CIPHER $SSHOPTS $NAS"
+sq(){ printf "%s" "$1" | sed "s/'/'\\\\''/g"; }
+
+# Remote file listing. GNU find's -printf is fastest but doesn't exist on BSD
+# remotes (TrueNAS, macOS), so probe once and fall back to a batched stat.
+# Emits: <relative path>\t<size>\t<mtime epoch>
+RCAP=""
+rcap(){
+  [ -n "$RCAP" ] && return
+  RCAP=$($SSHV 'if find . -maxdepth 0 -printf "" >/dev/null 2>&1; then echo printf;
+                elif stat -c %s . >/dev/null 2>&1; then echo gnu; else echo bsd; fi' 2>/dev/null)
+  [ -z "$RCAP" ] && RCAP=printf
+}
+rlist(){   # $1 = remote directory
+  rcap
+  case "$RCAP" in
+    printf) printf '%s\n' "$1" | $SSHV 'IFS= read -r p; find "$p" -type f -printf "%P\t%s\t%T@\n" 2>/dev/null' ;;
+    gnu)    printf '%s\n' "$1" | $SSHV 'IFS= read -r p; cd "$p" 2>/dev/null && find . -type f -exec stat -c "%n	%s	%Y" {} + 2>/dev/null | sed "s|^\./||"' ;;
+    *)      printf '%s\n' "$1" | $SSHV 'IFS= read -r p; cd "$p" 2>/dev/null && find . -type f -exec stat -f "%N	%z	%m" {} + 2>/dev/null | sed "s|^\./||"' ;;
+  esac
+}
+trash_it(){ if command -v trash >/dev/null 2>&1; then trash "$1" >/dev/null 2>&1; else osascript -e "tell application \"Finder\" to delete (POSIX file \"$1\" as alias)" >/dev/null 2>&1; fi; }
+hr(){ printf '%s\n' "------------------------------------------------------------"; }
+# JSON string escape — MUST escape newlines, or the event line becomes invalid
+# JSON and the GUI silently drops it (symptom: an item stuck on "verifying").
+jesc(){ printf '%s' "$1" | perl -0777 -pe 's/\\/\\\\/g; s/"/\\"/g; s/\r//g; s/\t/ /g; s/\n/\\n/g'; }
+ev(){ [ -n "$EV" ] && printf '%s\n' "$1" >> "$EV"; }
+nbytes(){ printf '%s' "$1" | wc -c | tr -d ' '; }
+
+# Shorten a filename to fit the encrypted share's byte limit:
+#   1) drop #hashtag words   2) truncate the END of the stem, keeping the extension
+shorten_name(){
+  local n="$1" ext stem keep
+  n=$(printf '%s' "$n" | sed -E 's/#[[:alnum:]_]+//g; s/[[:space:]]{2,}/ /g; s/[[:space:]]+\./\./g; s/^[[:space:]]+//; s/[[:space:]]+$//')
+  [ "$(nbytes "$n")" -le "$MAXNAME" ] && { printf '%s' "$n"; return; }
+  ext=""; case "$n" in *.*) ext=".${n##*.}";; esac
+  stem="${n%"$ext"}"
+  keep=$(( MAXNAME - $(nbytes "$ext") ))
+  stem=$(printf '%s' "$stem" | cut -c1-"$keep" | sed -E 's/[[:space:]._-]+$//')
+  printf '%s%s' "$stem" "$ext"
+}
+
+# Rename every too-long file under $1; echoes "old -> new" per rename.
+fix_long_names(){
+  local root="$1" f bn new dir target i
+  while IFS= read -r f; do
+    bn=$(basename "$f")
+    [ "$(nbytes "$bn")" -le "$MAXNAME" ] && continue
+    new=$(shorten_name "$bn"); dir=$(dirname "$f"); target="$dir/$new"; i=1
+    while [ -e "$target" ] && [ "$target" != "$f" ]; do
+      case "$new" in *.*) target="$dir/${new%.*}-$i.${new##*.}";; *) target="$dir/$new-$i";; esac
+      i=$((i+1))
+    done
+    if mv "$f" "$target" 2>/dev/null; then printf '%s -> %s\n' "$bn" "$(basename "$target")"; fi
+  done < <(find "$root" -type f 2>/dev/null)
+}
+
+echo "Send to NAS  —  $BATCH_COUNT item(s), $BATCH_HUMAN  →  $DEST"; echo
+echo "[$(date '+%F %T')] BATCH START  $BATCH_COUNT item(s), $BATCH_HUMAN -> $DEST" >> "$LOG"
+if [ -n "$EV" ]; then
+  _names=""
+  for _s in "${SRCS[@]}"; do _names="$_names,\"$(jesc "$(basename "$_s")")\""; done
+  _tfiles=$(find "${SRCS[@]}" -type f ! -name '.DS_Store' ! -name '._*' 2>/dev/null | wc -l | tr -d ' ')
+  _tbytes=$(du -ck "${SRCS[@]}" 2>/dev/null | tail -1 | awk '{print $1*1024}')
+  ev "{\"t\":\"batch\",\"state\":\"start\",\"count\":$BATCH_COUNT,\"human\":\"$(jesc "$BATCH_HUMAN")\",\"dest\":\"$(jesc "$DEST")\",\"items\":[${_names#,}],\"files\":${_tfiles:-0},\"bytes\":${_tbytes:-0}}"
+fi
+$SSHV true 2>/dev/null   # prime the shared ssh connection
+
+if [ -n "$MF" ]; then mkdir -p "$MF"; printf '%s\n' "$DEST" > "$MF/dest"; fi
+
+moved=0; kept=0; n=0; total=${#SRCS[@]}
+for s in "${SRCS[@]}"; do
+  n=$((n+1)); b=$(basename "$s"); ERR=$(mktemp)
+  # graceful stop requested? leave the remaining folders untouched.
+  if [ -n "$CTL" ] && [ -e "$CTL" ]; then
+    echo "   stopped by request — $((total-n+1)) folder(s) not started"
+    ev "{\"t\":\"batch\",\"state\":\"stopped\",\"remaining\":$((total-n+1))}"
+    break
+  fi
+  if [ -n "$MF" ]; then
+    printf '%s\n' "$s" > "$MF/$n.src"; printf '%s\n' "$b" > "$MF/$n.name"; printf '%s\n' "$n" > "$MF/state"
+    if printf '%s\n' "$DEST/$b" | $SSHV 'IFS= read -r p; test -d "$p"' 2>/dev/null; then
+      rlist "$DEST/$b" | cut -f1 > "$MF/$n.pre" 2>/dev/null
+    else
+      : > "$MF/$n.pre"; : > "$MF/$n.newdir"
+    fi
+  fi
+  sz=$(du -ch "$s" 2>/dev/null | tail -1 | awk '{print $1}')
+  hr; echo "[$n/$total] $b  ($sz)"
+  ibytes=$(du -ck "$s" 2>/dev/null | tail -1 | awk '{print $1*1024}')
+  ifiles=$(find "$s" -type f ! -name '.DS_Store' ! -name '._*' 2>/dev/null | wc -l | tr -d ' ')
+  ev "{\"t\":\"item\",\"state\":\"start\",\"idx\":$n,\"name\":\"$(jesc "$b")\",\"human\":\"$(jesc "$sz")\",\"bytes\":${ibytes:-0},\"files\":${ifiles:-0}}"
+
+  # -- preflight: auto-shorten names too long for the encrypted share --------
+  renlist=""; nren=0
+  if [ -d "$s" ]; then
+    if find "$s" -type f 2>/dev/null | awk -F/ -v m="$MAXNAME" 'length($NF)>m{f=1} END{exit !f}'; then
+      ev "{\"t\":\"item\",\"state\":\"renaming\",\"idx\":$n}"
+      renlist=$(fix_long_names "$s")
+    fi
+  elif [ "$(nbytes "$b")" -gt "$MAXNAME" ]; then
+    newb=$(shorten_name "$b")
+    if mv "$s" "$(dirname "$s")/$newb" 2>/dev/null; then
+      renlist="$b -> $newb"; s="$(dirname "$s")/$newb"; b="$newb"
+    fi
+  fi
+  [ -n "$renlist" ] && nren=$(printf '%s\n' "$renlist" | wc -l | tr -d ' ')
+  if [ "$nren" -gt 0 ]; then
+    echo "   shortened $nren filename(s) to fit the ${MAXNAME}-char limit of the encrypted share"
+    { echo "[$(date '+%F %T')]   RENAMED $nren file(s) in $b"; printf '%s\n' "$renlist" | sed 's/^/      /'; } >> "$LOG"
+  fi
+  # anything still too long (should be none) blocks the move for this item
+  longlist=""
+  if [ -d "$s" ]; then
+    longlist=$(find "$s" -type f 2>/dev/null | awk -F/ -v m="$MAXNAME" 'length($NF)>m {print $NF}')
+  else
+    [ "$(nbytes "$b")" -gt "$MAXNAME" ] && longlist="$b"
+  fi
+  nlong=0; [ -n "$longlist" ] && nlong=$(printf '%s\n' "$longlist" | wc -l | tr -d ' ')
+
+  # -- conflict scan: NEVER overwrite a NAS file that is newer, or a different
+  # -- size (that would destroy a genuinely different file). Same name + same
+  # -- size + not newer = safe to overwrite (idempotent re-send).
+  conflicts=""; ncf=0; INCL=""
+  if [ -d "$s" ]; then
+    REM=$(mktemp); LOC=$(mktemp)
+    rlist "$DEST/$b" > "$REM" 2>/dev/null
+    if [ -s "$REM" ]; then
+      ( cd "$s" && find . -type f ! -name '.DS_Store' ! -name '._*' -print0 2>/dev/null \
+          | xargs -0 -n 200 stat -f '%N	%z	%m' 2>/dev/null | sed 's|^\./||' ) > "$LOC"
+      conflicts=$(awk -F'\t' '
+        NR==FNR { rs[$1]=$2; rt[$1]=$3; next }
+        ($1 in rs) {
+          if (rs[$1]+0 != $2+0) printf "%s  —  NAS copy is a DIFFERENT size (NAS %s bytes, local %s bytes)\n", $1, rs[$1], $2;
+          else if (rt[$1]+0 > $3+0+2) printf "%s  —  NAS copy is NEWER than your local file\n", $1;
+        }' "$REM" "$LOC")
+      if [ -n "$conflicts" ]; then
+        ncf=$(printf '%s\n' "$conflicts" | wc -l | tr -d ' ')
+        INCL=$(mktemp)
+        awk -F'  —  ' 'NR==FNR{c[$1]=1;next} !($1 in c){print $1}' \
+            <(printf '%s\n' "$conflicts") <(cut -f1 "$LOC") | sed "s|^|$b/|" > "$INCL"
+        echo "   protected $ncf file(s) on the NAS from being overwritten; sending $(wc -l < "$INCL" | tr -d ' ') other file(s)"
+        [ -n "${SEND_TO_NAS_DEBUG:-}" ] && { echo "   --- include list ---"; head -5 "$INCL" | sed 's/^/     /'; }
+      fi
+    fi
+    rm -f "$REM" "$LOC"
+  fi
+
+  # -- transfer -------------------------------------------------------------
+  d=$(dirname "$s")
+  bytes="${ibytes:-0}"
+  run_local_tar(){
+    if [ -n "$INCL" ]; then tar --no-mac-metadata -c -C "$d" -T "$INCL"
+    else tar --no-mac-metadata --exclude .DS_Store --exclude '._*' -c -C "$d" "$b"; fi
+  }
+  # NOTE: no -m — we WANT original file modification times preserved on the NAS.
+  # Directory utime/chmod failures on the ACL'd encrypted share are harmless noise;
+  # the move is gated on verification, not on tar's exit status.
+  # NB: do NOT add --keep-newer-files here — GNU tar refuses to combine it with
+  # --no-overwrite-dir and aborts the whole extraction. Overwrite protection is
+  # done by the conflict scan above, which also covers size mismatches.
+  RTARCMD="tar --warning=no-unknown-keyword -x --no-same-permissions --no-overwrite-dir -C '$(sq "$DEST")'"
+  if [ -n "$EV" ]; then
+    ev "{\"t\":\"item\",\"state\":\"transferring\",\"idx\":$n}"
+    PVOUT=$(mktemp)
+    ( run_local_tar 2>>"$ERR" | pv -n -s "${bytes:-0}" 2>"$PVOUT" | $SSHV "$RTARCMD" 2>>"$ERR" ) &
+    xpid=$!
+    last=-1
+    while kill -0 "$xpid" 2>/dev/null; do
+      p=$(tail -1 "$PVOUT" 2>/dev/null | tr -dc '0-9')
+      if [ -n "$p" ] && [ "$p" != "$last" ]; then ev "{\"t\":\"item\",\"state\":\"progress\",\"idx\":$n,\"pct\":$p}"; last=$p; fi
+      sleep 0.3
+    done
+    wait "$xpid"; tstatus=$?
+    rm -f "$PVOUT"
+    ev "{\"t\":\"item\",\"state\":\"verifying\",\"idx\":$n}"
+  else
+    if command -v pv >/dev/null 2>&1; then
+      run_local_tar 2>>"$ERR" | pv -s "${bytes:-0}" | $SSHV "$RTARCMD" 2>>"$ERR"
+    else
+      run_local_tar 2>>"$ERR" | $SSHV "$RTARCMD" 2>>"$ERR"
+    fi
+    tstatus=$?
+  fi
+
+  # -- verify (ground truth: real file counts on the NAS) -------------------
+  if [ -d "$s" ]; then
+    lc=$(find "$s" -type f ! -name '.DS_Store' ! -name '._*' 2>/dev/null | wc -l | tr -d ' ')
+    want=$((lc - nlong))
+    rc=$(printf '%s\n' "$DEST/$b" | $SSHV 'IFS= read -r p; find "$p" -type f 2>/dev/null | wc -l' 2>/dev/null | tr -d ' ')
+    rc=${rc:-0}
+    [ "$rc" -ge "$want" ] && ok=1 || ok=0
+    detail="$rc/$want files on NAS"
+  else
+    if printf '%s\n' "$DEST/$b" | $SSHV 'IFS= read -r p; test -e "$p"' 2>/dev/null; then ok=1; else ok=0; fi
+    [ "$nlong" -gt 0 ] && ok=0
+    detail="file present=$ok"
+  fi
+
+  # -- decide ---------------------------------------------------------------
+  if [ "$ncf" -gt 0 ]; then
+    kept=$((kept+1))
+    echo "   !!  KEPT LOCAL — $ncf file(s) on the NAS were protected from being overwritten."
+    echo "       They are newer, or a different size, so the NAS version may be the better copy."
+    echo "       Everything else transferred ($detail). Conflicts:"
+    printf '%s\n' "$conflicts" | head -5 | sed 's/^/         /'
+    [ "$ncf" -gt 5 ] && echo "         ... and $((ncf-5)) more"
+    [ -s "$ERR" ] && { echo "       transfer messages:"; sed 's/^/         /' "$ERR" | head -5; }
+    { echo "[$(date '+%F %T')]   KEPT $b — $ncf overwrite conflict(s) ($detail)"; printf '%s\n' "$conflicts" | sed 's/^/      /'; } >> "$LOG"
+    ev "{\"t\":\"item\",\"state\":\"done\",\"idx\":$n,\"result\":\"kept\",\"detail\":\"$(jesc "$ncf file(s) on the NAS were protected from being overwritten (newer, or a different size). Everything else transferred ($detail).")\",\"messages\":\"$(jesc "$(printf '%s\n' "$conflicts" | head -30)")\"}"
+    rm -f "$INCL"; rm -f "$ERR"; continue
+  fi
+  rm -f "$INCL"
+  if [ "$ok" -eq 1 ] && [ "$nlong" -eq 0 ] && [ -z "$KEEP" ]; then
+    ev "{\"t\":\"item\",\"state\":\"trashing\",\"idx\":$n}"
+    trash_it "$s"
+    if [ -n "$MF" ]; then
+      # macOS privacy blocks listing ~/.Trash, so probe the exact path instead.
+      # On a name collision the Trash copy can't be located — revert then falls
+      # back to pulling the folder back from the NAS, so origin is still restored.
+      [ -e "$HOME/.Trash/$b" ] && printf '%s\n' "$HOME/.Trash/$b" > "$MF/$n.trash"
+      printf '%s\n' "done" > "$MF/$n.status"
+    fi
+    moved=$((moved+1))
+    echo "   OK  verified ($detail) — original moved to Trash"
+    echo "[$(date '+%F %T')]   OK   MOVED->Trash  $b  ($detail)" >> "$LOG"
+    ev "{\"t\":\"item\",\"state\":\"done\",\"idx\":$n,\"result\":\"moved\",\"detail\":\"$(jesc "$detail")\"}"
+  elif [ "$ok" -eq 1 ] && [ "$nlong" -eq 0 ]; then
+    moved=$((moved+1))
+    echo "   OK  verified ($detail) — kept local (copy mode)"
+    echo "[$(date '+%F %T')]   OK   COPIED-kept  $b  ($detail)" >> "$LOG"
+    ev "{\"t\":\"item\",\"state\":\"done\",\"idx\":$n,\"result\":\"copied\",\"detail\":\"$(jesc "$detail")\"}"
+  elif [ "$nlong" -gt 0 ]; then
+    kept=$((kept+1))
+    echo "   !!  KEPT LOCAL — $nlong file(s) have names longer than $MAXNAME chars."
+    echo "       The Archive share is ENCRYPTED; such names cannot be stored there."
+    echo "       Everything else transferred ($detail). Shorten these names, then resend:"
+    printf '%s\n' "$longlist" | head -5 | sed 's/^/         /'
+    [ "$nlong" -gt 5 ] && echo "         ... and $((nlong-5)) more"
+    { echo "[$(date '+%F %T')]   KEPT $b — $nlong name(s) >$MAXNAME chars ($detail)"; printf '%s\n' "$longlist" | sed 's/^/      long: /'; } >> "$LOG"
+    ev "{\"t\":\"item\",\"state\":\"done\",\"idx\":$n,\"result\":\"kept\",\"detail\":\"$(jesc "$nlong file(s) exceed the ${MAXNAME}-char limit of the encrypted share; everything else transferred ($detail)")\",\"messages\":\"$(jesc "$(printf '%s\n' "$longlist" | head -20)")\"}"
+  else
+    kept=$((kept+1))
+    echo "   !!  KEPT LOCAL — verification failed ($detail, tar status=$tstatus). Nothing deleted."
+    [ -s "$ERR" ] && { echo "       messages:"; sed 's/^/         /' "$ERR" | head -8; }
+    { echo "[$(date '+%F %T')]   KEPT $b — verify failed ($detail, tar status=$tstatus)"; [ -s "$ERR" ] && sed 's/^/      /' "$ERR" | head -20; } >> "$LOG"
+    ev "{\"t\":\"item\",\"state\":\"done\",\"idx\":$n,\"result\":\"error\",\"detail\":\"$(jesc "verification failed ($detail, tar status=$tstatus) — nothing deleted")\",\"messages\":\"$(jesc "$(head -20 "$ERR" 2>/dev/null)")\"}"
+  fi
+  rm -f "$ERR"
+done
+
+hr
+echo "Batch done:  $moved ok,  $kept kept local   →  $DEST"
+echo "[$(date '+%F %T')] BATCH END    $moved ok, $kept kept  -> $DEST" >> "$LOG"
+ev "{\"t\":\"batch\",\"state\":\"end\",\"moved\":$moved,\"kept\":$kept}"
+# Notify ONLY on problems — routine progress/completion is visible in the GUI.
+if [ "$kept" -gt 0 ]; then
+  osascript -e "display notification \"$moved done, $kept kept local — see window\" with title \"Send to NAS\" subtitle \"-> $DEST\"" >/dev/null 2>&1
+fi
+ssh -O exit -o ControlPath=$CM $NAS 2>/dev/null
+echo; echo "Log: $LOG"
+BODY
+  printf 'rm -f "$0"\n'
+} > "$tmp"
+chmod +x "$tmp"
+
+if [ -n "${SEND_TO_NAS_DRYRUN:-}" ]; then echo "$tmp"; exit 0; fi
+if [ -n "${SEND_TO_NAS_DEST:-}" ] || [ -n "${SEND_TO_NAS_INLINE:-}" ]; then bash "$tmp"; exit $?; fi
+
+notify "Starting — $human" "$count item(s) → $dest"
+open -a Terminal "$tmp"

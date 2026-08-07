@@ -1,0 +1,125 @@
+#!/bin/bash
+# send-to-nas-rollback — undo work recorded in a batch manifest.
+#
+#   send-to-nas-rollback <manifest-dir> current [--apply]
+#   send-to-nas-rollback <manifest-dir> all     [--apply]
+#
+#   current : roll back ONLY the in-flight folder (Cancel). Deletes from the NAS
+#             the files this transfer created for that folder; the local original
+#             is untouched (it is only trashed after a folder fully verifies).
+#   all     : roll back the whole batch (Abort and revert). Same deletion for every
+#             folder in the batch, PLUS restores each trashed local original from
+#             the Trash back to where it came from.
+#
+# Without --apply it only PRINTS what it would do (dry run). It never deletes a
+# file that already existed on the NAS before this batch — only files this batch
+# actually created, computed by diffing against the pre-transfer snapshot.
+
+set -o pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+NAS="nas"
+CONFIG="${SEND_TO_NAS_CONFIG:-$HOME/.config/send-to-nas/config}"
+# shellcheck disable=SC1090
+[ -f "$CONFIG" ] && . "$CONFIG"
+SSHV="ssh -o BatchMode=yes -o LogLevel=ERROR $NAS"
+
+# Remote file listing, portable across GNU and BSD remotes (see send-to-nas).
+# Emits: <relative path>\t<size>\t<mtime epoch>
+RCAP=""
+rcap(){
+  [ -n "$RCAP" ] && return
+  RCAP=$($SSHV 'if find . -maxdepth 0 -printf "" >/dev/null 2>&1; then echo printf;
+                elif stat -c %s . >/dev/null 2>&1; then echo gnu; else echo bsd; fi' 2>/dev/null)
+  [ -z "$RCAP" ] && RCAP=printf
+}
+rlist(){
+  rcap
+  case "$RCAP" in
+    printf) printf '%s\n' "$1" | $SSHV 'IFS= read -r p; find "$p" -type f -printf "%P\t%s\t%T@\n" 2>/dev/null' ;;
+    gnu)    printf '%s\n' "$1" | $SSHV 'IFS= read -r p; cd "$p" 2>/dev/null && find . -type f -exec stat -c "%n	%s	%Y" {} + 2>/dev/null | sed "s|^\./||"' ;;
+    *)      printf '%s\n' "$1" | $SSHV 'IFS= read -r p; cd "$p" 2>/dev/null && find . -type f -exec stat -f "%N	%z	%m" {} + 2>/dev/null | sed "s|^\./||"' ;;
+  esac
+}
+
+MF="$1"; MODE="${2:-current}"; APPLY="${3:-}"
+[ -d "$MF" ] || { echo "no manifest: $MF" >&2; exit 1; }
+DEST=$(cat "$MF/dest" 2>/dev/null)
+[ -n "$DEST" ] || { echo "manifest has no destination" >&2; exit 1; }
+cur=$(cat "$MF/state" 2>/dev/null); cur=${cur:-0}
+
+sq(){ printf "%s" "$1" | sed "s/'/'\\\\''/g"; }
+say(){ [ "$APPLY" = "--apply" ] && printf '%s\n' "$1" || printf 'would: %s\n' "$1"; }
+
+idxs=""
+case "$MODE" in
+  current) idxs="$cur" ;;
+  all)     idxs=$(ls -1 "$MF"/*.name 2>/dev/null | sed 's|.*/||; s|\.name$||' | sort -n) ;;
+  *) echo "mode must be 'current' or 'all'" >&2; exit 1 ;;
+esac
+
+delfiles=0; delfolders=0; restored=0
+plan_files=0; plan_folders=0; plan_restore=0; plan_keep=0
+for i in $idxs; do
+  [ -f "$MF/$i.name" ] || continue
+  name=$(cat "$MF/$i.name"); src=$(cat "$MF/$i.src" 2>/dev/null)
+  rdir="$DEST/$name"
+
+  # --- restore the local original FIRST, so nothing is deleted from the NAS
+  # --- until origin is safe again.
+  if [ "$MODE" = "all" ] && [ -n "$src" ] && [ ! -e "$src" ]; then
+    tp=$(cat "$MF/$i.trash" 2>/dev/null)
+    if [ -n "$tp" ] && [ -e "$tp" ]; then
+      plan_restore=$((plan_restore+1)); say "restore $src from Trash"
+      [ "$APPLY" = "--apply" ] && { mv "$tp" "$src" 2>/dev/null && restored=$((restored+1)); }
+    else
+      plan_restore=$((plan_restore+1)); say "pull $name back from the NAS to $src (not recoverable from Trash)"
+      if [ "$APPLY" = "--apply" ]; then
+        mkdir -p "$(dirname "$src")"
+        if printf '%s\n' "$rdir" | $SSHV "IFS= read -r p; tar -c -C \"\$(dirname \"\$p\")\" \"\$(basename \"\$p\")\"" 2>/dev/null \
+             | tar -x -C "$(dirname "$src")" 2>/dev/null; then
+          restored=$((restored+1))
+        else
+          echo "  !! could not restore $src — leaving the NAS copy in place for safety"; continue
+        fi
+      fi
+    fi
+  fi
+
+  if [ -f "$MF/$i.newdir" ]; then
+    # the whole folder was created by this batch — remove it entirely
+    _cnt=$(printf '%s\n' "$rdir" | $SSHV 'IFS= read -r p; find "$p" -type f 2>/dev/null | wc -l' 2>/dev/null | tr -d ' ')
+    plan_folders=$((plan_folders+1)); plan_files=$((plan_files+${_cnt:-0}))
+    say "delete NAS folder $rdir (created by this batch, ${_cnt:-0} file(s))"
+    if [ "$APPLY" = "--apply" ]; then
+      printf '%s\n' "$rdir" | $SSHV "IFS= read -r p; rm -rf \"\$p\"" 2>/dev/null && delfolders=$((delfolders+1))
+    fi
+  else
+    # merged into an existing folder — delete ONLY files not present beforehand
+    now=$(mktemp); pre="$MF/$i.pre"
+    rlist "$rdir" | cut -f1 > "$now" 2>/dev/null
+    added=$(comm -13 <(sort "$pre" 2>/dev/null) <(sort "$now" 2>/dev/null))
+    nadd=0; [ -n "$added" ] && nadd=$(printf '%s\n' "$added" | wc -l | tr -d ' ')
+    plan_keep=$((plan_keep + $(wc -l < "$pre" 2>/dev/null | tr -d ' ')))
+    if [ "$nadd" -gt 0 ]; then
+      plan_files=$((plan_files+nadd))
+      say "delete $nadd file(s) this batch added to $rdir"
+      if [ "$APPLY" = "--apply" ]; then
+        printf '%s\n' "$added" | $SSHV "cd '$(sq "$rdir")' 2>/dev/null && xargs -d '\n' -r rm -f --" 2>/dev/null
+        # prune directories this batch left empty
+        printf '%s\n' "$rdir" | $SSHV "IFS= read -r p; find \"\$p\" -mindepth 1 -type d -empty -delete" 2>/dev/null
+        delfiles=$((delfiles+nadd))
+      fi
+    else
+      say "nothing to delete in $rdir"
+    fi
+    rm -f "$now"
+  fi
+
+done
+
+echo "SUMMARY delete_files=$plan_files delete_folders=$plan_folders restore=$plan_restore keep_existing=$plan_keep"
+if [ "$APPLY" = "--apply" ]; then
+  echo "rollback done: $delfiles file(s) deleted, $delfolders folder(s) deleted, $restored original(s) restored"
+else
+  echo "(dry run — nothing changed; pass --apply to perform)"
+fi

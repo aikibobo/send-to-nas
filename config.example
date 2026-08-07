@@ -1,0 +1,20 @@
+# Send to NAS — copy to ~/.config/send-to-nas/config and edit.
+# Every value is optional; these are the defaults.
+
+# SSH host alias (must exist in ~/.ssh/config and work without a password)
+NAS=nas
+
+# Where the destination browser starts
+BASE=/volume1/Archive
+
+# SSH cipher. aes256-gcm is fastest on CPUs with AES acceleration;
+# try chacha20-poly1305@openssh.com on hardware without it.
+CIPHER=aes256-gcm@openssh.com
+
+# Maximum filename length at the destination. Leave empty to detect it —
+# encrypted shares (eCryptfs) cap names near 143 chars where ext4/btrfs allow 255.
+MAXNAME=
+
+# Synology only: refuse to transfer while Synology Drive is running, because it
+# rewrites files written out-of-band into "_Conflict" copies. auto | off
+DRIVE_GUARD=auto
