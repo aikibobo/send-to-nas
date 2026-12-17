@@ -53,6 +53,7 @@ if command -v swiftc >/dev/null 2>&1; then
   <key>CFBundleExecutable</key><string>SendToNAS</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -67,6 +68,17 @@ PLIST
     fi
   done
   [ -n "$built" ] || warn "GUI failed to compile — see /tmp/stn-build.log"
+  # icon: drawn by gui/make-icon.swift, so the repo holds no binary artwork
+  mkdir -p "$APP/Contents/Resources"
+  iconset="$(mktemp -d)/AppIcon.iconset"
+  if swift "$HERE/gui/make-icon.swift" "$iconset" 2>>/tmp/stn-build.log \
+     && iconutil -c icns "$iconset" -o "$APP/Contents/Resources/AppIcon.icns"; then
+    touch "$APP"   # make Finder and the Dock pick up the new icon
+    ok "app icon drawn"
+  else
+    warn "app icon failed — see /tmp/stn-build.log"
+  fi
+  rm -rf "$(dirname "$iconset")"
 else
   warn "swiftc not found — install Xcode Command Line Tools (xcode-select --install)"
 fi
