@@ -57,12 +57,16 @@ if command -v swiftc >/dev/null 2>&1; then
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-  if swiftc -parse-as-library -O -target arm64-apple-macos13 \
-       -o "$APP/Contents/MacOS/SendToNAS" "$HERE/gui/main.swift" 2>/tmp/stn-build.log; then
-    ok "GUI compiled → $APP"
-  else
-    warn "GUI failed to compile — see /tmp/stn-build.log"
-  fi
+  # Some Command Line Tools releases ship an SDK whose SwiftUI needs a macro
+  # plugin they lack (@State fails). Fall back to the older SDKs that sit next to it.
+  built=""
+  for sdk in "" $(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX[0-9]*.sdk 2>/dev/null | sort -rV); do
+    if swiftc -parse-as-library -O -target arm64-apple-macos13 ${sdk:+-sdk "$sdk"} \
+         -o "$APP/Contents/MacOS/SendToNAS" "$HERE/gui/main.swift" 2>/tmp/stn-build.log; then
+      built=1; ok "GUI compiled → $APP${sdk:+ (SDK $(basename "$sdk"))}"; break
+    fi
+  done
+  [ -n "$built" ] || warn "GUI failed to compile — see /tmp/stn-build.log"
 else
   warn "swiftc not found — install Xcode Command Line Tools (xcode-select --install)"
 fi
