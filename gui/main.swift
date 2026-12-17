@@ -312,6 +312,9 @@ enum NAS {
     }
 }
 
+let idleQuitKey = "idleQuitMinutes"
+let idleQuitDefault = 30
+
 final class AppModel: ObservableObject {
     @Published var batches: [Batch] = []
     @Published var pendingJobs: [PendingJob] = []
@@ -329,6 +332,8 @@ final class AppModel: ObservableObject {
     private var controls: [UUID: String] = [:]
     private var queuedWork: [UUID: (paths: [String], dest: String)] = [:]
     private var timer: Timer?
+    /// Last moment the app had something to do or show; the idle quit counts from here.
+    private var lastBusy = Date()
 
     private let sampleEvery: TimeInterval = 0.5
     private let avgWindow: TimeInterval = 10.0
@@ -345,7 +350,22 @@ final class AppModel: ObservableObject {
             self?.scanQueue()
             self?.drainEvents()
             self?.updateRates()
+            self?.quitIfIdle()
         }
+    }
+
+    // MARK: Idle quit
+
+    /// Quit after `idleQuitMinutes` (Settings, 0 = never) with nothing to do. A running,
+    /// queued or paused batch, an open destination picker, or a finished batch that
+    /// still shows a problem all count as busy. The engine relaunches the app with
+    /// `open -a` on the next Send to NAS, so quitting loses nothing.
+    private func quitIfIdle() {
+        let busy = !pendingJobs.isEmpty || batches.contains { !$0.finished || $0.hasProblem }
+        if busy { lastBusy = Date(); return }
+        let minutes = UserDefaults.standard.object(forKey: idleQuitKey) as? Int ?? idleQuitDefault
+        guard minutes > 0, Date().timeIntervalSince(lastBusy) >= Double(minutes) * 60 else { return }
+        NSApp.terminate(nil)
     }
 
     // MARK: Queue intake
@@ -1080,5 +1100,24 @@ struct SendToNASApp: App {
         WindowGroup("Send to NAS") {
             ContentView(model: model).onAppear { model.start() }
         }
+        Settings { SettingsView() }
+    }
+}
+
+/// Send to NAS → Settings… (⌘,)
+struct SettingsView: View {
+    @AppStorage(idleQuitKey) private var idleQuit = idleQuitDefault
+
+    var body: some View {
+        Form {
+            Picker("Quit when idle for", selection: $idleQuit) {
+                Text("Never").tag(0)
+                ForEach([5, 15, 30, 60, 120], id: \.self) { Text("\($0) minutes").tag($0) }
+            }
+            Text("Idle means no transfer running, queued or paused, and no problem left on screen. The next Send to NAS opens the app again.")
+                .font(.system(size: 11)).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(20).frame(width: 380)
     }
 }
