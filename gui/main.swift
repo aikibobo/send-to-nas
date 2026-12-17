@@ -1053,7 +1053,7 @@ struct ContentView: View {
                     Image(systemName: "externaldrive.badge.timemachine")
                         .font(.system(size: 34)).foregroundColor(.secondary)
                     Text("No transfers yet").font(.headline)
-                    Text("Right-click files in Finder → Quick Actions → Send to NAS")
+                    Text("Right-click files in Finder → Send to NAS")
                         .font(.system(size: 11)).foregroundColor(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1092,8 +1092,24 @@ struct ContentView: View {
     }
 }
 
+/// Files handed over by the Finder right-click item (the Finder Sync extension).
+/// The extension is sandboxed and cannot run the engine, so the app does: the
+/// engine writes a queue job exactly as it does for the Quick Action.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let paths = urls.filter(\.isFileURL).map(\.path)
+        guard !paths.isEmpty else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: NSString(string: "~/.local/bin/send-to-nas").expandingTildeInPath)
+        p.arguments = paths
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        try? p.run()
+    }
+}
+
 @main
 struct SendToNASApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
 
     var body: some Scene {

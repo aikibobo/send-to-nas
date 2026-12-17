@@ -60,11 +60,11 @@ if command -v swiftc >/dev/null 2>&1; then
 PLIST
   # Some Command Line Tools releases ship an SDK whose SwiftUI needs a macro
   # plugin they lack (@State fails). Fall back to the older SDKs that sit next to it.
-  built=""
+  built=""; built_sdk=""
   for sdk in "" $(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX[0-9]*.sdk 2>/dev/null | sort -rV); do
     if swiftc -parse-as-library -O -target arm64-apple-macos13 ${sdk:+-sdk "$sdk"} \
          -o "$APP/Contents/MacOS/SendToNAS" "$HERE/gui/main.swift" 2>/tmp/stn-build.log; then
-      built=1; ok "GUI compiled → $APP${sdk:+ (SDK $(basename "$sdk"))}"; break
+      built=1; built_sdk=$sdk; ok "GUI compiled → $APP${sdk:+ (SDK $(basename "$sdk"))}"; break
     fi
   done
   [ -n "$built" ] || warn "GUI failed to compile — see /tmp/stn-build.log"
@@ -79,6 +79,25 @@ PLIST
     warn "app icon failed — see /tmp/stn-build.log"
   fi
   rm -rf "$(dirname "$iconset")"
+
+  # Finder right-click item (a Finder Sync extension, like BetterZip's). It sits
+  # inside the app and needs a signature; an ad-hoc one is enough on this Mac.
+  # Order matters: sign the extension first, then the app that contains it.
+  APPEX="$APP/Contents/PlugIns/SendToNASFinder.appex"
+  rm -rf "$APPEX"; mkdir -p "$APPEX/Contents/MacOS"
+  cp "$HERE/finder/Info.plist" "$APPEX/Contents/Info.plist"
+  if [ -n "$built" ] && swiftc -O -target arm64-apple-macos13 ${built_sdk:+-sdk "$built_sdk"} \
+       -module-name SendToNASFinder -application-extension -Xlinker -e -Xlinker _NSExtensionMain \
+       -o "$APPEX/Contents/MacOS/SendToNASFinder" "$HERE/finder/FinderSync.swift" 2>>/tmp/stn-build.log \
+     && codesign -f -s - --entitlements "$HERE/finder/extension.entitlements" "$APPEX" 2>>/tmp/stn-build.log \
+     && codesign -f -s - "$APP" 2>>/tmp/stn-build.log; then
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R "$APP"
+    pluginkit -a "$APPEX" && pluginkit -e use -i local.aik.sendtonas.finder
+    ok "Finder right-click item installed"
+  else
+    rm -rf "$APP/Contents/PlugIns"
+    warn "Finder right-click item failed to build — see /tmp/stn-build.log (the Quick Action still works)"
+  fi
 else
   warn "swiftc not found — install Xcode Command Line Tools (xcode-select --install)"
 fi
@@ -119,4 +138,4 @@ else
 fi
 
 echo
-echo "Done. Select files in Finder → right-click → Quick Actions → Send to NAS"
+echo "Done. Select files in Finder → right-click → Send to NAS"
