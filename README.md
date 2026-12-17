@@ -6,7 +6,7 @@ for big sets of small and medium files, transfer speed increases dramatically.
 
 ![Transfer progress](docs/progress.png)
 
-Right-click a selection in Finder → **Quick Actions → Send to NAS** → pick a
+Right-click a selection in Finder → **Send to NAS** → pick a
 destination in a column browser → the files stream over SSH, every file is
 verified at the destination, and only then are the originals moved to the Trash.
 
@@ -50,7 +50,10 @@ cd send-to-nas
 ./install.sh
 ```
 
-Then enable the Quick Action once in **System Settings → Extensions → Finder**.
+The right-click item is a Finder Sync extension that install.sh registers and
+enables. If it does not show up, switch on **Send to NAS** under **System
+Settings → General → Login Items & Extensions**. The
+Quick Action (**Quick Actions → Send to NAS**) is installed as well, as a fallback.
 
 The app is compiled locally from source, so there is nothing to notarise and
 nothing unsigned to approve.
@@ -61,6 +64,10 @@ Settings live in `~/.config/send-to-nas/config`, created on first install from
 [config.example](config.example). The two that matter are `NAS` (your SSH host
 alias) and `BASE` (where the destination browser starts).
 
+Send to NAS → **Settings…** (⌘,) sets how long the app waits with nothing to
+do before it quits (default 30 minutes, or never). The next Send to NAS opens it
+again.
+
 ## How it works
 
 | Path | What |
@@ -68,7 +75,9 @@ alias) and `BASE` (where the destination browser starts).
 | `bin/send-to-nas` | the engine — all transfer logic, emits JSONL progress events |
 | `bin/send-to-nas-rollback` | undoes a batch from its manifest (dry run by default) |
 | `gui/main.swift` | SwiftUI progress window; renders engine events, holds no logic |
+| `finder/` | the Finder Sync extension behind the right-click item |
 | `quickaction/` | the Finder Quick Action bundle |
+| `gui/make-icon.swift` | draws the app icon at install time |
 
 Transfers run as `tar | ssh | tar`. Before each folder the engine snapshots what
 is already at the destination — that snapshot is what makes both
