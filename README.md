@@ -52,7 +52,7 @@ cd send-to-nas
 
 The right-click item is a Finder Sync extension that install.sh registers and
 enables. If it does not show up, switch on **Send to NAS** under **System
-Settings → General → Login Items & Extensions → File Providers / Finder**. The
+Settings → General → Login Items & Extensions**. The
 Quick Action (**Quick Actions → Send to NAS**) is installed as well, as a fallback.
 
 The app is compiled locally from source, so there is nothing to notarise and
