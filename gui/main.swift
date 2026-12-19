@@ -312,6 +312,9 @@ enum NAS {
     }
 }
 
+let idleQuitKey = "idleQuitMinutes"
+let idleQuitDefault = 30
+
 final class AppModel: ObservableObject {
     @Published var batches: [Batch] = []
     @Published var pendingJobs: [PendingJob] = []
@@ -329,6 +332,8 @@ final class AppModel: ObservableObject {
     private var controls: [UUID: String] = [:]
     private var queuedWork: [UUID: (paths: [String], dest: String)] = [:]
     private var timer: Timer?
+    /// Last moment the app had something to do or show; the idle quit counts from here.
+    private var lastBusy = Date()
 
     private let sampleEvery: TimeInterval = 0.5
     private let avgWindow: TimeInterval = 10.0
@@ -338,6 +343,7 @@ final class AppModel: ObservableObject {
     private let maxConcurrent = 2
 
     func start() {
+        guard timer == nil else { return }           // a reopened window calls this again
         for d in [queueDir, eventsDir, manifestRoot] {
             try? FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
         }
@@ -345,13 +351,29 @@ final class AppModel: ObservableObject {
             self?.scanQueue()
             self?.drainEvents()
             self?.updateRates()
+            self?.quitIfIdle()
         }
+    }
+
+    // MARK: Idle quit
+
+    /// Quit after `idleQuitMinutes` (Settings, 0 = never) with nothing to do. A running,
+    /// queued or paused batch, an open destination picker, or a finished batch that
+    /// still shows a problem all count as busy. The engine relaunches the app with
+    /// `open -a` on the next Send to NAS, so quitting loses nothing.
+    private func quitIfIdle() {
+        let busy = !pendingJobs.isEmpty || batches.contains { !$0.finished || $0.hasProblem }
+        if busy { lastBusy = Date(); return }
+        let minutes = UserDefaults.standard.object(forKey: idleQuitKey) as? Int ?? idleQuitDefault
+        guard minutes > 0, Date().timeIntervalSince(lastBusy) >= Double(minutes) * 60 else { return }
+        NSApp.terminate(nil)
     }
 
     // MARK: Queue intake
 
     private func scanQueue() {
         guard let files = try? FileManager.default.contentsOfDirectory(atPath: queueDir) else { return }
+        for f in files.sorted() where f.hasSuffix(".request") { acceptRequest(f) }
         for f in files.sorted() where f.hasSuffix(".job") {
             let full = (queueDir as NSString).appendingPathComponent(f)
             if seenJobs.contains(full) { continue }
@@ -372,6 +394,24 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// A selection from the Finder right-click item: {"paths":[…]}. The extension is
+    /// sandboxed and cannot run the engine, so the app does; the engine then writes
+    /// the .job file exactly as it does for the Quick Action.
+    private func acceptRequest(_ name: String) {
+        let full = (queueDir as NSString).appendingPathComponent(name)
+        guard let data = FileManager.default.contents(atPath: full) else { return }
+        // Remove it first: a request that cannot be removed would run on every tick.
+        guard (try? FileManager.default.removeItem(atPath: full)) != nil,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let paths = obj["paths"] as? [String], !paths.isEmpty else { return }
+        lastBusy = Date()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: NSString(string: "~/.local/bin/send-to-nas").expandingTildeInPath)
+        p.arguments = paths
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { NSLog("Send to NAS: could not start the engine: \(error)") }
     }
 
     /// Destination chosen — queue or run the engine for this job.
@@ -1033,7 +1073,7 @@ struct ContentView: View {
                     Image(systemName: "externaldrive.badge.timemachine")
                         .font(.system(size: 34)).foregroundColor(.secondary)
                     Text("No transfers yet").font(.headline)
-                    Text("Right-click files in Finder → Quick Actions → Send to NAS")
+                    Text("Right-click files in Finder → Send to NAS")
                         .font(.system(size: 11)).foregroundColor(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1080,5 +1120,24 @@ struct SendToNASApp: App {
         WindowGroup("Send to NAS") {
             ContentView(model: model).onAppear { model.start() }
         }
+        Settings { SettingsView() }
+    }
+}
+
+/// Send to NAS → Settings… (⌘,)
+struct SettingsView: View {
+    @AppStorage(idleQuitKey) private var idleQuit = idleQuitDefault
+
+    var body: some View {
+        Form {
+            Picker("Quit when idle for", selection: $idleQuit) {
+                Text("Never").tag(0)
+                ForEach([5, 15, 30, 60, 120], id: \.self) { Text("\($0) minutes").tag($0) }
+            }
+            Text("Idle means no transfer running, queued or paused, and no problem left on screen. The next Send to NAS opens the app again.")
+                .font(.system(size: 11)).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(20).frame(width: 380)
     }
 }
