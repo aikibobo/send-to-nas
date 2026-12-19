@@ -343,6 +343,7 @@ final class AppModel: ObservableObject {
     private let maxConcurrent = 2
 
     func start() {
+        guard timer == nil else { return }           // a reopened window calls this again
         for d in [queueDir, eventsDir, manifestRoot] {
             try? FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
         }
@@ -372,6 +373,7 @@ final class AppModel: ObservableObject {
 
     private func scanQueue() {
         guard let files = try? FileManager.default.contentsOfDirectory(atPath: queueDir) else { return }
+        for f in files.sorted() where f.hasSuffix(".request") { acceptRequest(f) }
         for f in files.sorted() where f.hasSuffix(".job") {
             let full = (queueDir as NSString).appendingPathComponent(f)
             if seenJobs.contains(full) { continue }
@@ -392,6 +394,24 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// A selection from the Finder right-click item: {"paths":[…]}. The extension is
+    /// sandboxed and cannot run the engine, so the app does; the engine then writes
+    /// the .job file exactly as it does for the Quick Action.
+    private func acceptRequest(_ name: String) {
+        let full = (queueDir as NSString).appendingPathComponent(name)
+        guard let data = FileManager.default.contents(atPath: full) else { return }
+        // Remove it first: a request that cannot be removed would run on every tick.
+        guard (try? FileManager.default.removeItem(atPath: full)) != nil,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let paths = obj["paths"] as? [String], !paths.isEmpty else { return }
+        lastBusy = Date()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: NSString(string: "~/.local/bin/send-to-nas").expandingTildeInPath)
+        p.arguments = paths
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { NSLog("Send to NAS: could not start the engine: \(error)") }
     }
 
     /// Destination chosen — queue or run the engine for this job.
@@ -1092,24 +1112,8 @@ struct ContentView: View {
     }
 }
 
-/// Files handed over by the Finder right-click item (the Finder Sync extension).
-/// The extension is sandboxed and cannot run the engine, so the app does: the
-/// engine writes a queue job exactly as it does for the Quick Action.
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    func application(_ application: NSApplication, open urls: [URL]) {
-        let paths = urls.filter(\.isFileURL).map(\.path)
-        guard !paths.isEmpty else { return }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: NSString(string: "~/.local/bin/send-to-nas").expandingTildeInPath)
-        p.arguments = paths
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        try? p.run()
-    }
-}
-
 @main
 struct SendToNASApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
 
     var body: some Scene {

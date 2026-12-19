@@ -17,7 +17,7 @@ They talk over a **JSONL event stream**: the engine appends events to the file i
 `SEND_TO_NAS_EVENTS`, the app tails it.
 
 Flow: Finder right-click item (`finder/`, a sandboxed Finder Sync extension that
-opens the app with the selection) or the Quick Action → `send-to-nas <paths>` →
+writes the paths to the queue folder and opens the app) or the Quick Action → `send-to-nas <paths>` →
 writes a job file to
 `~/.local/share/send-to-nas/queue/` → app shows the column picker → app re-invokes
 `send-to-nas` with `SEND_TO_NAS_DEST` + `SEND_TO_NAS_EVENTS` → engine runs inline.
