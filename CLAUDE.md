@@ -89,10 +89,11 @@ Rollback has a **dry run by default** — omit `--apply` to see what it would do
 
 ## Building the GUI
 
-```bash
-swiftc -parse-as-library -O -target arm64-apple-macos13 \
-  -o ~/Applications/"Send to NAS.app"/Contents/MacOS/SendToNAS gui/main.swift
-```
+Run `./install.sh` from the main checkout. Do not run `swiftc` into the installed
+app by hand: that breaks the bundle's ad-hoc signature, skips the Finder extension,
+and fails on SDKs whose SwiftUI macros need Xcode (install.sh falls back to an
+older SDK). Never run it from a temporary worktree either: it symlinks
+`~/.local/bin` to whatever checkout it runs from.
 
 To check the UI without asking the user for a screenshot: get the window rect via
 `osascript -e 'tell application "System Events" to tell process "SendToNAS" to get {position, size} of window 1'`,
