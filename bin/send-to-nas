@@ -58,11 +58,37 @@ if [ -z "$dest" ] && [ -d "$APP" ] && [ "${SEND_TO_NAS_UI:-}" != "terminal" ] &&
   exit 0
 fi
 
+# ---- one ssh connection per run --------------------------------------------
+# Every new ssh connection is a separate key approval when the key lives in an
+# agent that asks each time (1Password with approvals not remembered). So the
+# whole run shares one master connection. Its socket sits in a private (0700)
+# directory; whoever created that directory closes the master when done.
+# The app passes SEND_TO_NAS_SSH_DIR so its folder picker, this run and a
+# rollback share one connection; the app then closes it.
+SSH_DIR="${SEND_TO_NAS_SSH_DIR:-}"
+OWN_MASTER=""
+if [ -z "$SSH_DIR" ] || [ ! -d "$SSH_DIR" ] || [ ! -O "$SSH_DIR" ]; then
+  SSH_DIR=$(mktemp -d /tmp/stn-ssh.XXXXXX) || { echo "cannot create ssh socket dir" >&2; exit 1; }
+  OWN_MASTER=1
+fi
+CM="$SSH_DIR/cm"
+# ControlPersist is only the safety net for a crash; the master is closed explicitly.
+SSHO="-c $CIPHER -o BatchMode=yes -o LogLevel=ERROR -o ControlMaster=auto -o ControlPath=$CM -o ControlPersist=300"
+[ -n "${SEND_TO_NAS_SSH_CONFIG:-}" ] && SSHO="-F ${SEND_TO_NAS_SSH_CONFIG} $SSHO"   # tests: local sshd
+ssh_close(){
+  ssh ${SEND_TO_NAS_SSH_CONFIG:+-F "$SEND_TO_NAS_SSH_CONFIG"} -o ControlPath="$CM" -O exit "$NAS" >/dev/null 2>&1
+  rm -f "$CM"; rmdir "$SSH_DIR" 2>/dev/null
+}
+if [ -n "$OWN_MASTER" ]; then
+  trap ssh_close EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+fi
+
 # ---- pick destination (text browser fallback: Terminal mode / no GUI) ------
 if [ -z "$dest" ]; then
   cur="$BASE"
   while [ -z "$dest" ]; do
-    subs=$(ssh -o BatchMode=yes -o LogLevel=ERROR "$NAS" "cd \"$cur\" 2>/dev/null && ls -1p 2>/dev/null | sed -n 's:/\$::p'" 2>/dev/null \
+    subs=$(ssh $SSHO "$NAS" "cd \"$cur\" 2>/dev/null && ls -1p 2>/dev/null | sed -n 's:/\$::p'" 2>/dev/null \
            | grep -v -x -e '@eaDir' -e '#recycle')
     choice=$(osascript - "$cur" "$subs" <<'OSA' 2>/dev/null
 on run argv
@@ -95,7 +121,7 @@ fi
 # ---- into a synced Team Folder, shattering them into "_Conflict" copies.
 # ---- Skipped silently on any host without Synology's package manager.
 if [ "$DRIVE_GUARD" != "off" ]; then
-  if ssh -o BatchMode=yes -o LogLevel=ERROR "$NAS" \
+  if ssh $SSHO "$NAS" \
        'command -v /usr/syno/bin/synopkg >/dev/null 2>&1 && sudo /usr/syno/bin/synopkg is_onoff SynologyDrive 2>/dev/null' 2>/dev/null \
        | grep -q "is turned on"; then
     msg="Synology Drive is running on $NAS. If the destination is inside a Drive-synced folder, Drive will shatter this transfer into _Conflict copies. Stop Drive, choose a destination outside the synced share, or set DRIVE_GUARD=off in $CONFIG."
@@ -108,7 +134,7 @@ fi
 # ---- filename length limit: probe it rather than assume. Encrypted shares
 # ---- (eCryptfs) cap names around 143 chars where plain ext4/btrfs allow 255.
 if [ -z "$MAXNAME" ]; then
-  MAXNAME=$(ssh -o BatchMode=yes -o LogLevel=ERROR "$NAS" "
+  MAXNAME=$(ssh $SSHO "$NAS" "
     d=\$(mktemp -d '$(printf "%s" "$dest" | sed "s/'/'\\\\''/g")/.stn-probe.XXXXXX' 2>/dev/null) || exit
     best=0
     for n in 255 143 100; do
@@ -131,6 +157,8 @@ tmp=$(mktemp /tmp/send-to-nas.XXXXXX); mv "$tmp" "$tmp.command"; tmp="$tmp.comma
   printf 'export COPYFILE_DISABLE=1\n'
   printf 'LOG=%q; NAS=%q; CIPHER=%q; DEST=%q; MAXNAME=%q\n' "$LOG" "$NAS" "$CIPHER" "$dest" "$MAXNAME"
   printf 'BATCH_COUNT=%q; BATCH_HUMAN=%q\n' "$count" "$human"
+  printf 'CM=%q; SSH_DIR=%q; OWN_MASTER=%q; SSHO=%q\n' "$CM" "$SSH_DIR" "$OWN_MASTER" "$SSHO"
+  printf 'SSH_CFG=%q\n' "${SEND_TO_NAS_SSH_CONFIG:-}"
   printf '%s\n' 'EV="${SEND_TO_NAS_EVENTS:-}"'   # resolved at RUN time, not generation time
   printf 'SRCS=('
   for p in "$@"; do printf ' %q' "$p"; done
@@ -141,9 +169,15 @@ KEEP="${SEND_TO_NAS_KEEP:-}"
 # local original went, so Cancel / Abort-and-revert can undo precisely.
 MF="${SEND_TO_NAS_MANIFEST:-}"
 CTL="${SEND_TO_NAS_CONTROL:-}"      # touch this file to stop after the current item
-CM="/tmp/send-to-nas-cm-$$"
-SSHOPTS="-o BatchMode=yes -o LogLevel=ERROR -o ControlMaster=auto -o ControlPath=$CM -o ControlPersist=120"
-SSHV="ssh -c $CIPHER $SSHOPTS $NAS"
+# The ssh master was opened by send-to-nas itself (or by the app). Reuse it; if
+# this script owns it (OWN_MASTER), close it on any exit, Ctrl-C included.
+SSHV="ssh $SSHO $NAS"
+if [ -n "$OWN_MASTER" ]; then
+  mkdir -p -m 700 "$SSH_DIR" 2>/dev/null   # a dry-run script may run after its run closed the dir
+  ssh_close(){ ssh ${SSH_CFG:+-F "$SSH_CFG"} -o ControlPath="$CM" -O exit "$NAS" >/dev/null 2>&1; rm -f "$CM"; rmdir "$SSH_DIR" 2>/dev/null; }
+  trap ssh_close EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+fi
 sq(){ printf "%s" "$1" | sed "s/'/'\\\\''/g"; }
 
 # Remote file listing. GNU find's -printf is fastest but doesn't exist on BSD
@@ -402,7 +436,6 @@ ev "{\"t\":\"batch\",\"state\":\"end\",\"moved\":$moved,\"kept\":$kept}"
 if [ "$kept" -gt 0 ]; then
   osascript -e "display notification \"$moved done, $kept kept local — see window\" with title \"Send to NAS\" subtitle \"-> $DEST\"" >/dev/null 2>&1
 fi
-ssh -O exit -o ControlPath=$CM $NAS 2>/dev/null
 echo; echo "Log: $LOG"
 BODY
   printf 'rm -f "$0"\n'
@@ -411,6 +444,8 @@ chmod +x "$tmp"
 
 if [ -n "${SEND_TO_NAS_DRYRUN:-}" ]; then echo "$tmp"; exit 0; fi
 if [ -n "${SEND_TO_NAS_DEST:-}" ] || [ -n "${SEND_TO_NAS_INLINE:-}" ]; then bash "$tmp"; exit $?; fi
+
+trap - EXIT   # the Terminal window runs the script later; it closes the master itself
 
 notify "Starting — $human" "$count item(s) → $dest"
 open -a Terminal "$tmp"
