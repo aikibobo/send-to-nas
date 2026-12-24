@@ -84,6 +84,12 @@ is already at the destination — that snapshot is what makes both
 overwrite-protection and precise rollback possible. Runtime state (log, queue,
 manifests) lives in `~/.local/share/send-to-nas/`.
 
+A run opens **one** ssh connection and reuses it for everything — the folder
+picker, the checks, every transfer and a rollback — then closes it. If your key
+sits in an agent that asks before each use (1Password with approvals not
+remembered), you approve once per run. `tests/one-connection.sh` checks this
+against a throw-away local sshd.
+
 See [CLAUDE.md](CLAUDE.md) for the architecture and the invariants behind it.
 
 ## Safety model
