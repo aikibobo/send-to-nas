@@ -71,7 +71,7 @@ check "batch authenticates once" "$(auths)" 1
 check "all items copied" "$(grep -c '"result":"copied"' "$W/ev.jsonl")" 3
 bad=0; while IFS= read -r l; do printf '%s' "$l" | python3 -c 'import sys,json;json.load(sys.stdin)' 2>/dev/null || bad=$((bad+1)); done < "$W/ev.jsonl"
 check "event lines are valid JSON" "$bad" 0
-check "socket dir removed after the run" "$(ls -d /tmp/stn-ssh.* 2>/dev/null | xargs -n1 stat -f '%Su' 2>/dev/null | grep -c "$(id -un)" || true)" 0
+check "socket dir removed after the run" "$(find /tmp -maxdepth 1 -name 'stn-ssh.*' -newer "$W/sshd.pid" | wc -l | tr -d ' ')" 0
 check "no ssh master left running" "$(pgrep -f "ControlPath=/tmp/stn-ssh" | wc -l | tr -d ' ')" 0
 
 # 2. rollback of that batch (dry run, then apply)
