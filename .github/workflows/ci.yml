@@ -8,11 +8,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Syntax-check the shell tools
         run: |
-          for f in bin/*; do bash -n "$f"; done
+          for f in bin/* tests/*.sh; do bash -n "$f"; done
       - name: ShellCheck
         run: |
           sudo apt-get update -qq && sudo apt-get install -y shellcheck
-          shellcheck -S warning bin/* || true   # advisory, not blocking
+          shellcheck -S warning bin/* tests/*.sh || true   # advisory, not blocking
 
   app:
     runs-on: macos-26
@@ -22,3 +22,12 @@ jobs:
         run: |
           swiftc -parse-as-library -O -o /tmp/SendToNAS gui/main.swift
           test -x /tmp/SendToNAS
+
+  one-connection:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: A run and a rollback log in to the NAS once (local sshd)
+        run: |
+          command -v pv >/dev/null || brew install pv
+          tests/one-connection.sh

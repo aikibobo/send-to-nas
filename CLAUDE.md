@@ -45,6 +45,14 @@ Transfer mechanism is `tar | ssh | tar` — one stream, no per-file round trips.
 7. **Process each item independently** — one bad folder must never block the rest.
 8. `COPYFILE_DISABLE=1` plus `--exclude .DS_Store --exclude '._*'`, or macOS
    sidecar files litter the destination and double the file count.
+9. **One ssh connection per run.** The key lives in an agent that asks for every
+   new connection (1Password, approvals not remembered), so each extra bare
+   `ssh` is one more prompt. Every ssh call goes through the run's master
+   (`$SSHO` / `$SSHV` in the engine and rollback, `NAS.muxArgs` in the app),
+   with the transfer cipher on the first call because the master decides it.
+   The socket dir is `mktemp -d` (0700); whoever created it closes the master
+   (`ssh -O exit`, trapped on EXIT/INT/TERM/HUP). The app hands its dir over in
+   `SEND_TO_NAS_SSH_DIR` and closes it itself. `tests/one-connection.sh` checks it.
 
 ## Environment quirks this was built against
 
@@ -77,6 +85,12 @@ Others: `SEND_TO_NAS_DRYRUN=1` (print the generated script path),
 `SEND_TO_NAS_CONTROL=<file>` (touch it to stop cleanly between folders),
 `SEND_TO_NAS_UI=terminal` (old Terminal output instead of the GUI),
 `SEND_TO_NAS_DEBUG=1` (dump the include list on conflicts).
+`SEND_TO_NAS_SSH_DIR=<dir>` (reuse an ssh master opened by the caller, leave it open),
+`SEND_TO_NAS_SSH_CONFIG=<file>` (ssh config for tests against a local sshd).
+
+`tests/one-connection.sh` runs a throw-away sshd on 127.0.0.1 with its own keys
+and asserts a run, a rollback and the app's shared-socket case each log in once.
+It never touches `~/.ssh`, the agent or the NAS; run it after any ssh change.
 
 Always assert **every event line is valid JSON** after touching event output:
 

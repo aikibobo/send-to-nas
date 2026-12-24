@@ -257,6 +257,8 @@ struct PendingJob: Identifiable {
     var paths: [String]
     var count: Int
     var human: String
+    /// Private dir for this job's shared ssh master: picker, run and rollback reuse it.
+    let sshDir = NAS.makeSocketDir()
 }
 
 /// Settings shared with the engine: ~/.config/send-to-nas/config (KEY=VALUE).
@@ -289,13 +291,46 @@ enum NAS {
     static let host = Config.string("NAS", "nas")
     static let root = Config.string("BASE", "/volume1/Archive")
 
-    static func listFolders(_ path: String, done: @escaping ([String]) -> Void) {
+    static let cipher = Config.string("CIPHER", "aes256-gcm@openssh.com")
+
+    /// Every new ssh connection is one key approval in an agent that asks each
+    /// time (1Password), so a job's picker, run and rollback share one master
+    /// connection. Its socket lives in a private (0700) dir; empty = no sharing.
+    static func makeSocketDir() -> String {
+        var t = Array("/tmp/stn-ssh.XXXXXX".utf8CString)
+        return t.withUnsafeMutableBufferPointer { b in
+            mkdtemp(b.baseAddress!) != nil ? String(cString: b.baseAddress!) : ""
+        }
+    }
+
+    /// Same options as the engine; the cipher must match because the master decides it.
+    static func muxArgs(_ dir: String) -> [String] {
+        guard !dir.isEmpty else { return [] }
+        return ["-c", cipher, "-o", "ControlMaster=auto", "-o", "ControlPath=\(dir)/cm",
+                "-o", "ControlPersist=300"]
+    }
+
+    /// Close the job's master and remove its socket dir. Safe to call twice.
+    static func closeMaster(_ dir: String) {
+        guard !dir.isEmpty else { return }
+        DispatchQueue.global().async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            p.arguments = ["-o", "ControlPath=\(dir)/cm", "-O", "exit", host]
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            if (try? p.run()) != nil { p.waitUntilExit() }
+            try? FileManager.default.removeItem(atPath: dir + "/cm")
+            rmdir(dir)
+        }
+    }
+
+    static func listFolders(_ path: String, sshDir: String, done: @escaping ([String]) -> Void) {
         DispatchQueue.global().async {
             let q = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
             p.arguments = ["-o", "BatchMode=yes", "-o", "LogLevel=ERROR",
-                           "-o", "ConnectTimeout=10", host,
+                           "-o", "ConnectTimeout=10"] + muxArgs(sshDir) + [host,
                            "cd \(q) 2>/dev/null && ls -1p 2>/dev/null | grep '/$' | sed 's:/$::'"]
             let pipe = Pipe()
             p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
@@ -330,6 +365,7 @@ final class AppModel: ObservableObject {
     private var procs: [UUID: Process] = [:]
     private var manifests: [UUID: String] = [:]
     private var controls: [UUID: String] = [:]
+    private var sshDirs: [UUID: String] = [:]
     private var queuedWork: [UUID: (paths: [String], dest: String)] = [:]
     private var timer: Timer?
     /// Last moment the app had something to do or show; the idle quit counts from here.
@@ -418,6 +454,7 @@ final class AppModel: ObservableObject {
     func startJob(_ job: PendingJob, dest: String) {
         pendingJobs.removeAll { $0.id == job.id }
         var batch = Batch(dest: dest, count: job.count, human: job.human)
+        sshDirs[batch.id] = job.sshDir
         if runningCount >= maxConcurrent {
             batch.queued = true
             batches.append(batch)                    // newest at the bottom
@@ -448,7 +485,17 @@ final class AppModel: ObservableObject {
         env["SEND_TO_NAS_EVENTS"] = evPath
         env["SEND_TO_NAS_MANIFEST"] = mf
         env["SEND_TO_NAS_CONTROL"] = ctl
+        if let d = sshDirs[batchID], !d.isEmpty { env["SEND_TO_NAS_SSH_DIR"] = d }
         p.environment = env
+        // The master outlives the engine so a Cancel's rollback reuses it; close it
+        // when the engine ends, unless a stop is under way (finishStopped closes it then).
+        p.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self = self,
+                      !(self.batches.first(where: { $0.id == batchID })?.stopping ?? false) else { return }
+                self.closeSSH(batchID)
+            }
+        }
         manifests[batchID] = mf; controls[batchID] = ctl; procs[batchID] = p
         if let oh = FileHandle(forWritingAtPath: outPath) { p.standardOutput = oh; p.standardError = oh }
         do { try p.run() } catch {
@@ -469,7 +516,21 @@ final class AppModel: ObservableObject {
         spawn(batchID: id, paths: work.paths, dest: work.dest)
     }
 
-    func cancelJob(_ job: PendingJob) { pendingJobs.removeAll { $0.id == job.id } }
+    func cancelJob(_ job: PendingJob) {
+        pendingJobs.removeAll { $0.id == job.id }
+        NAS.closeMaster(job.sshDir)
+    }
+
+    private func closeSSH(_ id: UUID) {
+        if let d = sshDirs.removeValue(forKey: id) { NAS.closeMaster(d) }
+    }
+
+    /// Rollback reuses the batch's master while it is still open.
+    private func rollbackEnv(_ id: UUID) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        if let d = sshDirs[id], !d.isEmpty { env["SEND_TO_NAS_SSH_DIR"] = d }
+        return env
+    }
 
     /// Combined live figures for the status bar, as (number, unit) pairs.
     var agg: (bNow: (value: String, unit: String), bAvg: (value: String, unit: String),
@@ -542,10 +603,12 @@ final class AppModel: ObservableObject {
             self?.signalTree(bid, SIGKILL)
         }
         guard let mf = manifests[b.id] else { finishStopped(bid, note: "stopped"); return }
+        let env = rollbackEnv(bid)
         DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) { [weak self] in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: NSString(string: "~/.local/bin/send-to-nas-rollback").expandingTildeInPath)
             p.arguments = [mf, mode, "--apply"]
+            p.environment = env
             let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
             var out = ""
             if (try? p.run()) != nil {
@@ -564,6 +627,7 @@ final class AppModel: ObservableObject {
         batches[i].stopNote = note
         readers[id]?.handle.closeFile(); readers[id] = nil
         procs[id] = nil; queuedWork[id] = nil; history[id] = nil
+        closeSSH(id)
         pumpQueue()
     }
 
@@ -571,10 +635,12 @@ final class AppModel: ObservableObject {
     func previewRollback(_ b: Batch, mode: String,
                          done: @escaping (_ files: Int, _ folders: Int, _ restore: Int, _ keep: Int) -> Void) {
         guard let mf = manifests[b.id] else { done(0, 0, 0, 0); return }
+        let env = rollbackEnv(b.id)
         DispatchQueue.global().async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: NSString(string: "~/.local/bin/send-to-nas-rollback").expandingTildeInPath)
             p.arguments = [mf, mode]                     // no --apply → dry run
+            p.environment = env
             let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
             var out = ""
             if (try? p.run()) != nil {
@@ -1055,7 +1121,7 @@ struct DestinationPicker: View {
         if columns.count > idx { columns.removeSubrange(idx...) }
         columns.append(Column(path: path))
         let myIdx = columns.count - 1
-        NAS.listFolders(path) { names in
+        NAS.listFolders(path, sshDir: job.sshDir) { names in
             guard myIdx < columns.count, columns[myIdx].path == path else { return }
             columns[myIdx].entries = names
             columns[myIdx].loading = false
