@@ -19,9 +19,29 @@ set -o pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 NAS="nas"
 CONFIG="${SEND_TO_NAS_CONFIG:-$HOME/.config/send-to-nas/config}"
+CIPHER="aes256-gcm@openssh.com"
 # shellcheck disable=SC1090
 [ -f "$CONFIG" ] && . "$CONFIG"
-SSHV="ssh -o BatchMode=yes -o LogLevel=ERROR $NAS"
+# One ssh connection for the whole rollback (one key approval), shared with the
+# app's run when it passes SEND_TO_NAS_SSH_DIR; see send-to-nas.
+SSH_DIR="${SEND_TO_NAS_SSH_DIR:-}"
+OWN_MASTER=""
+if [ -z "$SSH_DIR" ] || [ ! -d "$SSH_DIR" ] || [ ! -O "$SSH_DIR" ]; then
+  SSH_DIR=$(mktemp -d /tmp/stn-ssh.XXXXXX) || { echo "cannot create ssh socket dir" >&2; exit 1; }
+  OWN_MASTER=1
+fi
+CM="$SSH_DIR/cm"
+SSHO="-c $CIPHER -o BatchMode=yes -o LogLevel=ERROR -o ControlMaster=auto -o ControlPath=$CM -o ControlPersist=300"
+[ -n "${SEND_TO_NAS_SSH_CONFIG:-}" ] && SSHO="-F ${SEND_TO_NAS_SSH_CONFIG} $SSHO"   # tests: local sshd
+SSHV="ssh $SSHO $NAS"
+if [ -n "$OWN_MASTER" ]; then
+  ssh_close(){
+    ssh ${SEND_TO_NAS_SSH_CONFIG:+-F "$SEND_TO_NAS_SSH_CONFIG"} -o ControlPath="$CM" -O exit "$NAS" >/dev/null 2>&1
+    rm -f "$CM"; rmdir "$SSH_DIR" 2>/dev/null
+  }
+  trap ssh_close EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+fi
 
 # Remote file listing, portable across GNU and BSD remotes (see send-to-nas).
 # Emits: <relative path>\t<size>\t<mtime epoch>
